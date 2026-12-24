@@ -67,9 +67,10 @@ jobs:
       # key as a changed one is. Not scripts/gpu-sources.sh: a change to it changes no source.
       - id: key
         run: |
-          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh \
-            scripts/build-audio.sh scripts/build-installer.sh scripts/build-dns.sh \
-            scripts/build-location.sh \
+          INPUTS=$(git ls-files -s -- guest site/idroid-logo.svg scripts/build-camera.sh scripts/build-airplay.sh \
+            scripts/build-audio.sh scripts/build-gamepad.sh scripts/build-installer.sh scripts/build-dns.sh \
+            scripts/build-location.sh scripts/build-cellular.sh scripts/build-stopwatch.sh \
+            scripts/test-ftvc.sh tests/host/FtvcEncoderTest.m tests/host/ftvctimingtest.c \
             scripts/build-gpu.sh gpu/env.sh gpu/sources.lock gpu/patches/reims-vgpu gpu/bundle)
           [ -n "$INPUTS" ]
           echo "key=ios-xcode-${XCODE_VERSION}-$(printf '%s\n' "$INPUTS" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -104,13 +105,18 @@ jobs:
             build/gpu/bundle-mac/reims-graphics.bundle
           key: bundle-xcode-${{ env.XCODE_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/bundle/**', 'gpu/env.sh', 'scripts/build-gpu.sh') }}
 
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
+      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge, location and cellular daemons
         run: |
           scripts/build-camera.sh
+          scripts/build-airplay.sh
           scripts/build-audio.sh
+          scripts/build-gamepad.sh
           scripts/build-installer.sh
           scripts/build-dns.sh
           scripts/build-location.sh
+          scripts/build-cellular.sh
+      - name: CarPlay display encoder tests
+        run: scripts/test-ftvc.sh
       - name: Metal bundles
         if: steps.bundle.outputs.cache-hit != 'true'
         run: |
@@ -121,8 +127,8 @@ jobs:
       - name: Pack
         run: |
           mkdir -p build/ios
-          tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-installer guest-dns \
-            guest-location \
+          tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
+            guest-location guest-cellular guest-stopwatch \
             gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
             gpu/bundle-mac/reims-graphics.bundle
           ls -l build/ios
@@ -148,6 +154,27 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
+
+      # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
+      # alike, and only after `ios` passed. Before all that builds, so that a step that fails
+      # below does not lose them: on main, every pull request would then wait for a Mac to make
+      # them again. Kept parts that went between ios-kept's look and this (GitHub drops old
+      # caches) leave no artifact to take either, and the download fails: run it again.
+      - uses: actions/cache/restore@v6
+        id: kept
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
+      - uses: actions/download-artifact@v8
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          name: ios
+          path: build/ios
+      - uses: actions/cache/save@v6
+        if: steps.kept.outputs.cache-hit != 'true'
+        with:
+          path: build/ios
+          key: ${{ needs.ios-kept.outputs.key }}
 
       - name: Toolchains
         run: |
@@ -197,14 +224,14 @@ jobs:
           key: gpu-linux-${{ hashFiles('gpu/sources.lock', 'gpu/patches/reims-vgpu/**', 'gpu/patches/metal2vulkan/**') }}
           restore-keys: gpu-linux-
 
-      # Turnip and what loads it (scripts/build-gpu.sh driver), built from the pinned Mesa and
-      # libadrenotools: kept, and not built again where neither the pins, the shim nor what writes
-      # its notices changed. Only non-PR runs save it (below).
+      # Turnip, PanVK and what loads them (scripts/build-gpu.sh driver), built from the pinned
+      # Mesa, mali-panvk and libadrenotools: kept, and not built again where neither the pins, the
+      # shim nor what writes their notices changed. Only non-PR runs save it (below).
       - uses: actions/cache/restore@v6
         id: driver
         with:
           path: build/gpu/driver
-          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
+          key: driver-${{ env.NDK_VERSION }}-${{ hashFiles('gpu/sources.lock', 'gpu/patches/mesa/**', 'gpu/patches/panvk/**', 'scripts/build-gpu.sh', 'scripts/source-terms.py', 'gpu/host/vulkan_shim.*', 'gpu/host/vulkan_adapt*', 'gpu/env.sh') }}
 
       - name: GPU sources
         if: steps.gpu-dist.outputs.cache-hit != 'true'
@@ -239,26 +266,7 @@ jobs:
       - name: ikernel
         run: scripts/build.sh
 
-      # What `ios` has just made, or the kept one, which is kept here: saved and read on Linux
-      # alike, and only after `ios` passed. Kept parts that went between ios-kept's look and this
-      # (GitHub drops old caches) leave no artifact to take either, and the download fails: run
-      # it again.
-      - uses: actions/cache/restore@v6
-        id: kept
-        with:
-          path: build/ios
-          key: ${{ needs.ios-kept.outputs.key }}
-      - uses: actions/download-artifact@v8
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          name: ios
-          path: build/ios
-      - uses: actions/cache/save@v6
-        if: steps.kept.outputs.cache-hit != 'true'
-        with:
-          path: build/ios
-          key: ${{ needs.ios-kept.outputs.key }}
-      - name: Camera provider, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
+      - name: Camera provider, mirroring encoder, speaker driver, IPA installer, DNS bridge and Metal bundles (from ios)
         run: |
           tar -xf build/ios/ios.tar -C build
           tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
@@ -288,12 +296,18 @@ jobs:
       - name: GPU host
         run: scripts/build-gpu.sh host
 
-      - name: Turnip and libadrenotools (gpu-host --driver)
+      - name: Turnip, PanVK and libadrenotools (gpu-host --driver)
         if: steps.driver.outputs.cache-hit != 'true'
         run: |
-          scripts/gpu-sources.sh libadrenotools mesa
+          scripts/gpu-sources.sh libadrenotools mesa panvk
           sudo apt-get update -q
-          sudo apt-get install -y -q bison flex glslang-tools
+          sudo apt-get install -y -q bison flex glslang-tools pkg-config patch spirv-tools \
+            clang-20 llvm-20-dev libclang-20-dev libclc-20-dev libllvmspirvlib-20-dev
+          # Meson looks for llvm-config by its unversioned name first: pin the one LLVM 20
+          # installation so clang, LLVM, libclc and the SPIR-V translator are one version.
+          LLVM_CONFIG="$(command -v llvm-config-20 || echo /usr/lib/llvm-20/bin/llvm-config)"
+          test -x "$LLVM_CONFIG"
+          sudo ln -sf "$LLVM_CONFIG" /usr/local/bin/llvm-config
           # Ubuntu's Meson is older than the one Mesa's meson.build asks for.
           python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
           PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
@@ -324,6 +338,17 @@ jobs:
           scripts/build-apk.sh | tee build/apk.log
           # Every part is in it: build-apk.sh only warns about a missing one.
           if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          unzip -p build/apk/idroid.apk assets/airplay/H264H7.videoencoder |
+            cmp - build/guest-airplay/H264H7.videoencoder
+          for side in phone watch; do
+            lib="native-clock-$side/idroid-stopwatch.dylib"
+            unzip -p build/apk/idroid.apk "assets/$lib" | cmp - "build/guest-stopwatch/$lib"
+          done
+          unzip -l build/apk/idroid.apk > build/apk-contents.txt
+          for lib in libidroid_vulkan.so libvulkan_freedreno.so libvulkan_panfrost.so; do
+            grep -q "lib/arm64-v8a/$lib\$" build/apk-contents.txt ||
+              { echo "::error::APK has no lib/arm64-v8a/$lib"; exit 1; }
+          done
           echo "version=$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log)" >> "$GITHUB_OUTPUT"
           NAME=iDroid-${GITHUB_REF_NAME//\//-}
           [[ "$GITHUB_REF" == refs/tags/* ]] || NAME=iDroid-$(git rev-parse --short HEAD)
@@ -331,12 +356,30 @@ jobs:
           (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
 
-      - name: GPU driver selection
+      - name: Android HID tests
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-36/android.jar"
+          mkdir -p build/hid-tests
+          for test in GamepadAudio GamepadInput GamepadPairing GamepadRumble GamepadTouch KeyboardUsage MouseState; do
+            javac --release 8 -Xlint:-options -cp "$CP" -d build/hid-tests "tests/host/${test}Test.java"
+            java -cp "build/hid-tests:$CP" "dev.idroid.panel.${test}Test"
+          done
+
+      - name: GPU driver selection and guest failure diagnostics
         run: |
           CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
-          mkdir -p build/gpu-tests
-          javac --release 8 -Xlint:-options -cp "$CP" -d build/gpu-tests tests/android/GpuDriverTest.java
-          java -cp "build/gpu-tests:$CP" dev.idroid.panel.GpuDriverTest
+          mkdir -p build/panel-tests
+          for test in GpuDriver ExitArchive; do
+            javac --release 8 -Xlint:-options -cp "$CP" -d build/panel-tests "tests/android/${test}Test.java"
+            java -cp "build/panel-tests:$CP" "dev.idroid.panel.${test}Test"
+          done
+
+      - name: TV remote
+        run: |
+          CP="build/apk/classes:$ANDROID_HOME/platforms/android-37.0/android.jar"
+          mkdir -p build/tv-tests
+          javac --release 8 -Xlint:-options -cp "$CP" -d build/tv-tests tests/android/TvRemoteTest.java
+          java -cp "build/tv-tests:$CP" dev.idroid.panel.TvRemoteTest
 
       - uses: actions/upload-artifact@v7
         with:
@@ -353,7 +396,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write   # to start the Issues workflow's look at what the release fixed
+      actions: write   # to start the Issues workflow's look at what the release fixed, and the site's build
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -377,6 +420,9 @@ jobs:
             gh workflow run issues.yml --ref "${{ github.event.repository.default_branch }}" -f release_tag="$TAG" \
               || echo "::warning::could not start the Issues workflow for $TAG"
           fi
+          # idroid.run's download page and release notes (site.yml), now that the APK is there.
+          gh workflow run site.yml --ref "${{ github.event.repository.default_branch }}" \
+            || echo "::warning::could not start the Site workflow for $TAG"
 
   # A build of main as the beta: the APK first, then the name that says its version, so the
   # app never offers a version whose APK is not there yet. Its notes, in English and Chinese

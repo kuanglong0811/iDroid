@@ -14,9 +14,11 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.util.Arrays;
 import java.util.EnumSet;
@@ -268,7 +270,7 @@ final class SileoBootstrap {
         }
         if (!updated.equals(raw)) {
             File tmp = new File(statusFile.getPath() + ".new");
-            try (OutputStream out = new FileOutputStream(tmp)) {
+            try (OutputStream out = createNewTemp(tmp)) {
                 out.write(updated.getBytes(StandardCharsets.UTF_8));
             }
             if (!tmp.renameTo(statusFile)) {
@@ -288,7 +290,7 @@ final class SileoBootstrap {
             }
         }
         File tmp = new File(file.getPath() + ".new");
-        try (OutputStream out = new FileOutputStream(tmp)) {
+        try (OutputStream out = createNewTemp(tmp)) {
             out.write(wrapper);
         }
         modes.setMode(tmp, 0755, false);
@@ -305,17 +307,39 @@ final class SileoBootstrap {
         return false;
     }
 
+    private static boolean parentInsideRoot(File dst, File destRoot, String rootCanon) throws IOException {
+        for (File cur = dst.getParentFile(); cur != null; cur = cur.getParentFile()) {
+            if (Files.exists(cur.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(cur.toPath()) && !Files.exists(cur.toPath())) {
+                    return false;
+                }
+                String canon = RealPath.canonical(cur);
+                if (!canon.equals(rootCanon) && !canon.startsWith(rootCanon + File.separator)) {
+                    return false;
+                }
+            }
+            if (cur.equals(destRoot)) return true;
+        }
+        return false;
+    }
+
     private static void mkdirs0755(File dir, File stopAt, ModeSetter modes) throws IOException {
         if (dir == null) return;
+        String stopCanon = RealPath.canonical(stopAt);
         if (!dir.isDirectory()) dir.mkdirs();
         for (File d = dir; d != null; d = d.getParentFile()) {
-            if (d.isDirectory()) modes.setMode(d, 0755, true);
+            if (d.isDirectory()) {
+                String canon = RealPath.canonical(d);
+                if (canon.equals(stopCanon) || canon.startsWith(stopCanon + File.separator)) {
+                    modes.setMode(d, 0755, true);
+                }
+            }
             if (d.equals(stopAt)) break;
         }
     }
 
     static void extractTar(InputStream in, File destRoot, ModeSetter modes) throws IOException {
-        String rootCanon = destRoot.getCanonicalPath();
+        String rootCanon = RealPath.canonical(destRoot);
         byte[] hdr = new byte[512];
         byte[] buf = new byte[65536];
         String nextPath = null;
@@ -328,6 +352,9 @@ final class SileoBootstrap {
             if (!prefix.isEmpty()) name = prefix + "/" + name;
             int mode = (int) (tarOctal(hdr, 100, 8) & 07777L);
             long size = tarOctal(hdr, 124, 12);
+            if (size < 0 || size > Long.MAX_VALUE - 511) {
+                throw new IOException("invalid tar entry size: " + size);
+            }
             byte type = hdr[156];
             String link = tarString(hdr, 157, 100);
 
@@ -356,35 +383,58 @@ final class SileoBootstrap {
             }
 
             File dst = new File(destRoot, name);
-            if (hasParentTraversal(name) || !dst.getPath().startsWith(destRoot.getPath() + File.separator)) {
+            if (name.indexOf('\0') >= 0
+                    || hasParentTraversal(name)
+                    || !dst.getPath().startsWith(destRoot.getPath() + File.separator)
+                    || !parentInsideRoot(dst, destRoot, rootCanon)) {
                 skipTarPayload(in, size);
                 continue;
             }
 
             if (type == '5') {
+                if (Files.isSymbolicLink(dst.toPath())) Files.deleteIfExists(dst.toPath());
                 mkdirs0755(dst, destRoot, modes);
                 if (mode > 0) modes.setMode(dst, mode, true);
                 skipTarPayload(in, size);
             } else if (type == '2') {
+                if (link.indexOf('\0') >= 0) {
+                    skipTarPayload(in, size);
+                    continue;
+                }
                 mkdirs0755(dst.getParentFile(), destRoot, modes);
                 Files.deleteIfExists(dst.toPath());
                 Files.createSymbolicLink(dst.toPath(), Paths.get(link));
                 skipTarPayload(in, size);
             } else if (type == '1') {
                 String relLink = link;
-                while (relLink.startsWith("./")) relLink = relLink.substring(2);
-                while (relLink.startsWith("/")) relLink = relLink.substring(1);
+                while (relLink.startsWith("./") || relLink.startsWith("/")) {
+                    relLink = relLink.startsWith("./") ? relLink.substring(2) : relLink.substring(1);
+                }
+                if (relLink.isEmpty() || relLink.indexOf('\0') >= 0 || hasParentTraversal(relLink)) {
+                    skipTarPayload(in, size);
+                    continue;
+                }
                 File target = new File(destRoot, relLink);
+                boolean targetInside;
+                try {
+                    targetInside = RealPath.canonical(target).startsWith(rootCanon + File.separator);
+                } catch (NoSuchFileException e) {
+                    // An unresolved source cannot be checked against the root. Skip this entry,
+                    // not the remainder of the archive, and leave any existing destination alone.
+                    skipTarPayload(in, size);
+                    continue;
+                }
+                if (!targetInside) {
+                    skipTarPayload(in, size);
+                    continue;
+                }
                 mkdirs0755(dst.getParentFile(), destRoot, modes);
                 Files.deleteIfExists(dst.toPath());
-                if (!hasParentTraversal(relLink)
-                        && target.getCanonicalPath().startsWith(rootCanon + File.separator)) {
-                    try {
-                        Files.createLink(dst.toPath(), target.toPath());
-                    } catch (IOException | UnsupportedOperationException e) {
-                        if (target.isFile()) {
-                            copyFile(target, dst, buf, mode > 0 ? mode : 0755, modes);
-                        }
+                try {
+                    Files.createLink(dst.toPath(), target.toPath());
+                } catch (IOException | UnsupportedOperationException e) {
+                    if (target.isFile()) {
+                        copyFile(target, dst, buf, mode > 0 ? mode : 0755, modes);
                     }
                 }
                 skipTarPayload(in, size);
@@ -392,7 +442,7 @@ final class SileoBootstrap {
                 mkdirs0755(dst.getParentFile(), destRoot, modes);
                 Files.deleteIfExists(dst.toPath());
                 File tmp = new File(dst.getPath() + ".new");
-                try (OutputStream out = new FileOutputStream(tmp)) {
+                try (OutputStream out = createNewTemp(tmp)) {
                     long rem = size;
                     while (rem > 0) {
                         int want = (int) Math.min(buf.length, rem);
@@ -414,10 +464,20 @@ final class SileoBootstrap {
         }
     }
 
+    private static OutputStream createNewTemp(File tmp) throws IOException {
+        Path p = tmp.toPath();
+        if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IOException("temporary path is a directory: " + tmp);
+        }
+        Files.deleteIfExists(p);
+        return Files.newOutputStream(p,
+                StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+    }
+
     private static void copyFile(File src, File dst, byte[] buf, int mode, ModeSetter modes)
             throws IOException {
         File tmp = new File(dst.getPath() + ".new");
-        try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(tmp)) {
+        try (InputStream in = new FileInputStream(src); OutputStream out = createNewTemp(tmp)) {
             for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
         }
         modes.setMode(tmp, mode, false);
@@ -445,7 +505,7 @@ final class SileoBootstrap {
         int off = 0;
         while (off < dst.length) {
             int n = in.read(dst, off, dst.length - off);
-            if (n < 0) return off > 0;
+            if (n < 0) return false;
             off += n;
         }
         return true;
@@ -462,10 +522,18 @@ final class SileoBootstrap {
         return new String(b, off, end - off, StandardCharsets.UTF_8);
     }
 
-    private static long tarOctal(byte[] b, int off, int len) {
+    private static long tarOctal(byte[] b, int off, int len) throws IOException {
         if ((b[off] & 0x80) != 0) {
-            long v = b[off] & 0x7f;
-            for (int i = 1; i < len; i++) v = (v << 8) | (b[off + i] & 0xff);
+            if ((b[off] & 0x40) != 0) {
+                throw new IOException("negative tar base-256 value");
+            }
+            long v = b[off] & 0x3f;
+            for (int i = 1; i < len; i++) {
+                if (v > (Long.MAX_VALUE >>> 8)) {
+                    throw new IOException("tar base-256 value overflows 64 bits");
+                }
+                v = (v << 8) | (b[off + i] & 0xff);
+            }
             return v;
         }
         long v = 0;

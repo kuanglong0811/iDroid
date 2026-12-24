@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
-import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.List;
 import java.util.Map;
+import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -66,8 +67,16 @@ final class FirmwareRange {
         Matcher range = RANGE.matcher(header == null ? "" : header.trim());
         if (!range.matches()) throw new IOException("invalid firmware Content-Range");
         try {
-            if (!"*".equals(range.group(3)) && Long.parseLong(range.group(3)) != size) return false;
-            if (Long.parseLong(range.group(1)) != from || Long.parseLong(range.group(2)) != to)
+            long first = Long.parseLong(range.group(1));
+            long last = Long.parseLong(range.group(2));
+            // Only a valid range can establish a different archive length (RFC 9110, 14.4).
+            if (last < first) throw new IOException("invalid firmware Content-Range");
+            if (!"*".equals(range.group(3))) {
+                long length = Long.parseLong(range.group(3));
+                if (length <= last) throw new IOException("invalid firmware Content-Range");
+                if (length != size) return false;
+            }
+            if (first != from || last != to)
                 throw new IOException("unexpected firmware byte range");
             return true;
         } catch (NumberFormatException e) {
@@ -86,11 +95,38 @@ final class FirmwareRange {
         }
     }
 
+    // Remaining socket timeout in milliseconds clamped to an overall nanoTime deadline.
+    // deadlineNanos == 0 means unbounded.
+    static int remainingTimeoutMs(int maxMs, long deadlineNanos, long nowNanos) throws IOException {
+        if (deadlineNanos == 0) return maxMs;
+        long remainingNanos = deadlineNanos - nowNanos;
+        if (remainingNanos <= 0) throw new IOException("firmware download timed out");
+        long remainingMs = (remainingNanos + 999_999L) / 1_000_000L;
+        return (int) Math.min(maxMs, Math.max(1L, remainingMs));
+    }
+
     // Only for fixed-size archive metadata. A short read must reach the network retry
     // path before the ZIP parser can mistake it for a malformed archive.
     static byte[] metadata(InputStream in, int count) throws IOException {
+        return metadata(in, count, 0L, System::nanoTime);
+    }
+
+    static byte[] metadata(InputStream in, int count, long deadlineNanos) throws IOException {
+        return metadata(in, count, deadlineNanos, System::nanoTime);
+    }
+
+    static byte[] metadata(InputStream in, int count, long deadlineNanos, LongSupplier clock) throws IOException {
         byte[] data = new byte[count];
-        new DataInputStream(in).readFully(data);
+        int offset = 0;
+        while (offset < count) {
+            if (deadlineNanos != 0 && deadlineNanos - clock.getAsLong() <= 0)
+                throw new IOException("firmware download timed out");
+            int n = in.read(data, offset, count - offset);
+            if (n < 0) throw new EOFException();
+            offset += n;
+        }
+        if (deadlineNanos != 0 && deadlineNanos - clock.getAsLong() <= 0)
+            throw new IOException("firmware download timed out");
         return data;
     }
 }

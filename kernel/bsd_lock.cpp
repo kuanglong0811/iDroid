@@ -14,24 +14,16 @@
 
 #include "darwin.h"
 #include "proc.h"
-#include "vm.h"
+#include "threads.h"
 
 namespace idroid::trap {
 
 namespace d = idroid::darwin;
 
-namespace {
-
-template <typename T>
-T* gp(uint64_t addr) { return reinterpret_cast<T*>(addr); }
-
-}  // namespace
-
 Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
   // Darwin's struct flock: start, len, pid, type (1 read, 2 unlock, 3 write), whence.
   struct DFlock { int64_t start, len; int32_t pid; int16_t type, whence; } df;
-  if (!vm::range_in_guest(arg, sizeof df)) return Sys::fail(d::EFAULT_);
-  memcpy(&df, gp<uint8_t>(arg), sizeof df);
+  if (!copy_in(&df, arg, sizeof df)) return Sys::fail(d::EFAULT_);
   struct flock64 lf {};
   // An unknown type must never become an unlock. XNU also accepts
   // F_UNLCK in a query, where only a conflicting writer is reported.
@@ -53,8 +45,8 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     // struct flocktimeout: the flock, then a timespec. Linux has no timed lock wait:
     // cap each sleep at 5 ms and count actual elapsed time since the first conflict.
     struct { int64_t sec, nsec; } to;
-    if (!vm::range_in_guest(arg + sizeof df, sizeof to)) return Sys::fail(d::EFAULT_);
-    memcpy(&to, gp<uint8_t>(arg + sizeof df), sizeof to);
+    if (arg > UINT64_MAX - sizeof df || !copy_in(&to, arg + sizeof df, sizeof to))
+      return Sys::fail(d::EFAULT_);
     // Widen before scaling the guest's 64-bit seconds; keep sub-ms timeouts intact.
     const auto timeout_ns = static_cast<__int128>(to.sec) * 1000000000 + to.nsec;
     int64_t start_ns = -1;
@@ -70,10 +62,18 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
       if (left <= 0) return Sys::fail(d::ETIMEDOUT_);
       constexpr long kPollNs = 5000000;
       const timespec delay{0, left < kPollNs ? static_cast<long>(left) : kPollNs};
-      if (nanosleep(&delay, nullptr) < 0 && errno != EINTR) return Sys::fail(d::err(errno));
+      int nr;
+      {
+        threads::BlockingGuard bg;
+        nr = nanosleep(&delay, nullptr);
+      }
+      if (nr < 0 && errno != EINTR) return Sys::fail(d::err(errno));
     }
   }
-  if (fcntl(fd, lcmd, &lf) != 0) return Sys::fail(d::err(errno));
+  {
+    threads::BlockingGuard bg(lcmd == F_SETLKW64 || lcmd == F_OFD_SETLKW);
+    if (fcntl(fd, lcmd, &lf) != 0) return Sys::fail(d::err(errno));
+  }
   if (cmd == 7 || cmd == 92) {
     df.type = lf.l_type == F_RDLCK ? 1 : lf.l_type == F_WRLCK ? 3 : 2;
     df.whence = lf.l_whence;
@@ -82,7 +82,7 @@ Sys do_fcntl_lock(int fd, int cmd, uint64_t arg) {
     // XNU reports the owner process's pid, and -1 for a lock it cannot name one for
     // (an OFD or flock lock). The host's pid is not the guest's.
     df.pid = lf.l_pid > 0 ? proc::guest_pid_of(lf.l_pid) : lf.l_pid;
-    memcpy(gp<uint8_t>(arg), &df, sizeof df);
+    if (!copy_out(arg, &df, sizeof df)) return Sys::fail(d::EFAULT_);
   }
   return Sys::ok();
 }
