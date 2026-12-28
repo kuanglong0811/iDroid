@@ -545,14 +545,41 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 	// finished digitizer events is what the host's touches amount to. Buttons: the side
 	// and volume buttons, keys of the consumer page.
 	if tv {
-		// A permanent keyboard for the remote's arrows, Return and Escape.
-		// Built-In keeps ikernel from treating it as a hotplug slot.
-		services = append(services, hidService(id, "keyboard", "Keyboard", 0x01, 0x06,
-			vDict{{"Built-In", vBool(true)}, {"Transport", vStr("USB")}}))
+		// A permanent keyboard for the remote's arrows, Return and Escape, plus a
+		// Siri Remote 2nd/3rd-gen pair (indirect digitizer touchpad 0x0D/0x05 and
+		// consumer control buttons 0x0C/0x01, both VID 0x004C / PID 0x0314 with a
+		// shared PhysicalDeviceUniqueID). Both services are required so tvOS's Focus
+		// Engine drives native 3D parallax/momentum AND GameController's
+		// _GCAppleTVRemoteControllerManager coalesces the pair (deviceType=5, >=2
+		// services) and publishes a GCMicroGamepad (GCDirectionalGamepad) for apps
+		// such as YouTube TV that read remote swipes via GCController.microGamepad.
+		// Built-In keeps ikernel from treating keyboard as a hotplug slot.
+		services = append(services,
+			hidService(id, "keyboard", "Keyboard", 0x01, 0x06,
+				vDict{{"Built-In", vBool(true)}, {"Transport", vStr("USB")}}),
+			hidService(id, "touchpad", "Siri Remote", 0x0D, 0x05, vDict{
+				{"Built-In", vBool(false)},
+				{"DisplayIntegrated", vBool(false)},
+				{"Transport", vStr("BluetoothLowEnergy")},
+				{"VendorID", vNum(0x004C)},
+				{"ProductID", vNum(0x0314)},
+				{"PhysicalDeviceUniqueID", vStr("IDROID-SIRI-REMOTE-001")},
+				{"Sensor Surface Width", vNum(3300)},
+				{"Sensor Surface Height", vNum(3300)},
+				{"SurfaceDimensions", vDict{{"Width", vNum(3300)}, {"Height", vNum(3300)}}},
+			}),
+			hidService(id, "buttons", "Siri Remote", 0x0C, 0x01, vDict{
+				{"Built-In", vBool(false)},
+				{"Transport", vStr("BluetoothLowEnergy")},
+				{"VendorID", vNum(0x004C)},
+				{"ProductID", vNum(0x0314)},
+				{"PhysicalDeviceUniqueID", vStr("IDROID-SIRI-REMOTE-001")},
+			}))
 	} else {
-		services = append(services, hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}))
+		services = append(services,
+			hidService(id, "touchscreen", "Touchscreen", 0x0D, 0x04, vDict{{"DisplayIntegrated", vBool(true)}}),
+			hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	}
-	services = append(services, hidService(id, "buttons", "Buttons", 0x0C, 0x01, nil))
 	// The watch panel feeds the raw accelerometer without locationd.
 	if watch {
 		services = append(services, accelerometerService(id))
@@ -643,7 +670,8 @@ func buildRegistryWithIdentity(dt *dtNode, camera bool, devID *deviceIdentity) *
 		clampBacklightEDRHeadroom(&node.props)
 		// On the OLED phone the same interface is a virtual control, not a claim
 		// about the physical panel. Without it CoreBrightness ignores slider changes.
-		if lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") {
+		// Only where the tree's backlight node has its marketing table (backlightTable).
+		if lcd(dt) || strings.HasPrefix(cstr(m), "iPhone") && backlightTable(dt) {
 			node.children = append(node.children, backlightService(node, id))
 		}
 	}
@@ -761,6 +789,24 @@ func clampBacklightEDRHeadroom(props *vDict) {
 			props.set(key, vData(u32(oneFixed)))
 		}
 	}
+}
+
+// backlightTable says whether the tree's backlight node has backlight-marketing-table, the
+// nits of each slider step, which CoreBrightness reads for a display with a backlight driver
+// (-[CBBacklightNode copyMarketingTable]) unless BrightnessControl's capabilities have one.
+// On a phone whose panels' brightness is under core-brightness instead, the backlight node
+// has no marketing table and BrightnessControl's NitsToUserBrightnessTable is a list of
+// curves, not of nits: CoreBrightness takes each item for a number
+// (DisplayCreateWithCapabilitiesAndID) and backboardd crashes at startup on
+// "-[__NSFrozenArrayM floatValue]: unrecognized selector".
+func backlightTable(dt *dtNode) bool {
+	for _, c := range dt.children {
+		if n, _ := c.prop("name"); cstr(n) == "backlight" {
+			_, ok := c.prop("backlight-marketing-table")
+			return ok
+		}
+	}
+	return false
 }
 
 // The backlight's driver, which an LCD has (AppleARMBacklight), the child of the tree's
@@ -1081,7 +1127,7 @@ func stampFor(dt *dtNode) string {
 	} else if cstr(m) == "HomeAccessory17,1" {
 		return "homeview-3\n"
 	} else if cstr(m) == "AppleTV14,1" {
-		return "tv-2\n"
+		return "tv-3\n"
 	}
 	return registryVersion
 }
